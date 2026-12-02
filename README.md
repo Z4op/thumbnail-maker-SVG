@@ -58,6 +58,4 @@ python cover_generator.py
 - Stop button to interrupt the job at any time
 - Safe shutdown: closing the window while generating stops the job gracefully
 
-## License
-
-MIT
+![[UI.png]]
