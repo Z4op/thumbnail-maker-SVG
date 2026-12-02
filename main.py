@@ -1,21 +1,18 @@
 """
-Generatore Copertine - GUI (PyQt6)
+Episode Cover Generator - GUI (PyQt6)
 
-Versione PyQt6 dello script che genera le copertine degli episodi
-a partire da un template SVG e le converte in PNG.
+Generates episode cover images from an SVG template (replacing the text
+of the element with id="ep_number") and converts each one to PNG.
 
-Requisiti:
+Requirements:
     pip install PyQt6 cairosvg
-oppure su CachyOS/Arch:
-    sudo pacman -S python-pyqt6
-    pip install cairosvg
 """
 
 import sys
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
-from PyQt6.QtCore import Qt, QObject, pyqtSignal
+from PyQt6.QtCore import Qt, QObject, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QLineEdit, QPushButton,
     QSpinBox, QFileDialog, QMessageBox, QGridLayout, QHBoxLayout,
@@ -29,159 +26,163 @@ except ImportError:
     CAIROSVG_OK = False
 
 
-class Lavoro(QObject):
-    """Elaborazione eseguita in un thread separato."""
+class CoverWorker(QObject):
+    """Background worker that generates the covers off the UI thread."""
     log = pyqtSignal(str)
-    progresso = pyqtSignal(int)
-    finito = pyqtSignal()
+    progress = pyqtSignal(int)
+    finished = pyqtSignal()
 
-    def __init__(self, template, cartella_svg, cartella_png,
-                 start_ep, end_ep, prefisso):
+    def __init__(self, template, svg_folder, png_folder,
+                 start_ep, end_ep, prefix):
         super().__init__()
         self.template = template
-        self.cartella_svg = cartella_svg
-        self.cartella_png = cartella_png
+        self.svg_folder = svg_folder
+        self.png_folder = png_folder
         self.start_ep = start_ep
         self.end_ep = end_ep
-        self.prefisso = prefisso
-        self.ferma_richiesta = False
+        self.prefix = prefix
+        self.stop_requested = False
 
-    def ferma(self):
-        self.ferma_richiesta = True
+    def stop(self):
+        self.stop_requested = True
 
     def run(self):
         try:
+            # Register the standard SVG namespace
             ET.register_namespace("", "http://www.w3.org/2000/svg")
 
-            path_svg = Path(self.cartella_svg)
-            path_png = Path(self.cartella_png)
-            path_svg.mkdir(parents=True, exist_ok=True)
-            path_png.mkdir(parents=True, exist_ok=True)
+            svg_dir = Path(self.svg_folder)
+            png_dir = Path(self.png_folder)
+            svg_dir.mkdir(parents=True, exist_ok=True)
+            png_dir.mkdir(parents=True, exist_ok=True)
 
             for ep in range(self.start_ep, self.end_ep + 1):
-                if self.ferma_richiesta:
-                    self.log.emit("Elaborazione interrotta dall'utente.")
+                if self.stop_requested:
+                    self.log.emit("Stopped by user.")
                     return
 
                 try:
                     tree = ET.parse(self.template)
                     root = tree.getroot()
                 except (ET.ParseError, OSError) as err:
-                    self.log.emit(f"ERRORE: template SVG non valido: {err}")
+                    self.log.emit(f"ERROR: invalid SVG template: {err}")
                     return
 
+                # Find the element with id="ep_number"
                 target = root.find(".//*[@id='ep_number']")
                 if target is None:
-                    self.log.emit("ERRORE: id='ep_number' non trovato nel "
-                                  "template. Controlla il file e riprova.")
+                    self.log.emit("ERROR: id='ep_number' not found in the "
+                                  "template. Check the file and retry.")
                     return
-                target.text = f"{self.prefisso}{ep}"
+                target.text = f"{self.prefix}{ep}"
 
-                file_svg = path_svg / f"episode_{ep:02d}.svg"
-                tree.write(file_svg, encoding="utf-8", xml_declaration=True)
+                # 1. Save the generated SVG
+                svg_file = svg_dir / f"episode_{ep:02d}.svg"
+                tree.write(svg_file, encoding="utf-8", xml_declaration=True)
 
-                file_png = path_png / f"episode_{ep:02d}.png"
-                cairosvg.svg2png(url=str(file_svg), write_to=str(file_png))
+                # 2. Convert the SVG to PNG
+                png_file = png_dir / f"episode_{ep:02d}.png"
+                cairosvg.svg2png(url=str(svg_file), write_to=str(png_file))
 
-                self.log.emit(f"Creati SVG e PNG per l'episodio {ep}")
-                self.progresso.emit(1)
+                self.log.emit(f"Created SVG and PNG for episode {ep}")
+                self.progress.emit(1)
 
-            self.log.emit(f"Fatto! Generati "
-                          f"{self.end_ep - self.start_ep + 1} episodi.")
-        except Exception as err:  # errori imprevisti (cartelle, permessi...)
-            self.log.emit(f"ERRORE imprevisto: {err}")
+            self.log.emit(f"Done! Generated {self.end_ep - self.start_ep + 1} "
+                          f"covers.")
+        except Exception as err:  # unexpected errors (folders, permissions...)
+            self.log.emit(f"Unexpected ERROR: {err}")
         finally:
-            self.finito.emit()
+            self.finished.emit()
 
 
-class Finestra(QMainWindow):
+class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Generatore Copertine Episode")
+        self.setWindowTitle("Episode Cover Generator")
         self.resize(680, 540)
         self.setMinimumSize(600, 500)
 
         self.thread = None
-        self.lavoro = None
+        self.worker = None
 
-        self._costruisci_interfaccia()
+        self._build_ui()
 
         if not CAIROSVG_OK:
-            self.log_msg("ATTENZIONE: modulo 'cairosvg' non installato. "
-                         "Esegui: pip install cairosvg")
+            self.log_msg("WARNING: the 'cairosvg' module is not installed. "
+                         "Run: pip install cairosvg")
 
     # ------------------------------------------------------------------
-    # Interfaccia
+    # UI
     # ------------------------------------------------------------------
-    def _costruisci_interfaccia(self):
-        centrale = QWidget()
-        self.setCentralWidget(centrale)
-        layout = QVBoxLayout(centrale)
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
         layout.setSpacing(10)
 
-        # --- Percorsi ---
-        griglia = QGridLayout()
-        griglia.addWidget(QLabel("File template SVG:"), 0, 0)
+        # --- Paths ---
+        grid = QGridLayout()
+        grid.addWidget(QLabel("SVG template file:"), 0, 0)
         self.in_template = QLineEdit()
-        griglia.addWidget(self.in_template, 1, 0)
-        btn_template = QPushButton("Sfoglia...")
-        btn_template.clicked.connect(self._scegli_template)
-        griglia.addWidget(btn_template, 1, 1)
+        grid.addWidget(self.in_template, 1, 0)
+        btn_template = QPushButton("Browse...")
+        btn_template.clicked.connect(self._pick_template)
+        grid.addWidget(btn_template, 1, 1)
 
-        griglia.addWidget(QLabel("Cartella di output SVG:"), 2, 0)
+        grid.addWidget(QLabel("SVG output folder:"), 2, 0)
         self.in_svg = QLineEdit("output_svg")
-        griglia.addWidget(self.in_svg, 3, 0)
-        btn_svg = QPushButton("Sfoglia...")
-        btn_svg.clicked.connect(lambda: self._scegli_cartella(self.in_svg))
-        griglia.addWidget(btn_svg, 3, 1)
+        grid.addWidget(self.in_svg, 3, 0)
+        btn_svg = QPushButton("Browse...")
+        btn_svg.clicked.connect(lambda: self._pick_folder(self.in_svg))
+        grid.addWidget(btn_svg, 3, 1)
 
-        griglia.addWidget(QLabel("Cartella di output PNG:"), 4, 0)
-        self.in_png = QLineEdit("copertine")
-        griglia.addWidget(self.in_png, 5, 0)
-        btn_png = QPushButton("Sfoglia...")
-        btn_png.clicked.connect(lambda: self._scegli_cartella(self.in_png))
-        griglia.addWidget(btn_png, 5, 1)
+        grid.addWidget(QLabel("PNG output folder:"), 4, 0)
+        self.in_png = QLineEdit("covers")
+        grid.addWidget(self.in_png, 5, 0)
+        btn_png = QPushButton("Browse...")
+        btn_png.clicked.connect(lambda: self._pick_folder(self.in_png))
+        grid.addWidget(btn_png, 5, 1)
 
-        griglia.setColumnStretch(0, 1)
-        layout.addLayout(griglia)
+        grid.setColumnStretch(0, 1)
+        layout.addLayout(grid)
 
-        # --- Episodi ---
-        box = QGroupBox("Episodi")
-        riga = QHBoxLayout(box)
-        riga.addWidget(QLabel("Da episodio:"))
+        # --- Episodes ---
+        box = QGroupBox("Episodes")
+        row = QHBoxLayout(box)
+        row.addWidget(QLabel("From episode:"))
         self.spin_start = QSpinBox()
         self.spin_start.setRange(0, 999999)
         self.spin_start.setValue(1)
-        riga.addWidget(self.spin_start)
-        riga.addSpacing(16)
-        riga.addWidget(QLabel("A episodio:"))
+        row.addWidget(self.spin_start)
+        row.addSpacing(16)
+        row.addWidget(QLabel("To episode:"))
         self.spin_end = QSpinBox()
         self.spin_end.setRange(0, 999999)
         self.spin_end.setValue(10)
-        riga.addWidget(self.spin_end)
-        riga.addSpacing(16)
-        riga.addWidget(QLabel("Prefisso:"))
-        self.in_prefisso = QLineEdit("Episode ")
-        self.in_prefisso.setMaximumWidth(140)
-        riga.addWidget(self.in_prefisso)
-        riga.addStretch(1)
+        row.addWidget(self.spin_end)
+        row.addSpacing(16)
+        row.addWidget(QLabel("Prefix:"))
+        self.in_prefix = QLineEdit("Episode ")
+        self.in_prefix.setMaximumWidth(140)
+        row.addWidget(self.in_prefix)
+        row.addStretch(1)
         layout.addWidget(box)
 
-        # --- Pulsanti ---
-        riga_btn = QHBoxLayout()
-        self.btn_avvia = QPushButton("Genera copertine")
-        self.btn_avvia.clicked.connect(self._avvia)
-        riga_btn.addWidget(self.btn_avvia)
-        self.btn_ferma = QPushButton("Ferma")
-        self.btn_ferma.setEnabled(False)
-        self.btn_ferma.clicked.connect(self._ferma)
-        riga_btn.addWidget(self.btn_ferma)
-        riga_btn.addStretch(1)
-        layout.addLayout(riga_btn)
+        # --- Buttons ---
+        btn_row = QHBoxLayout()
+        self.btn_start = QPushButton("Generate covers")
+        self.btn_start.clicked.connect(self._start)
+        btn_row.addWidget(self.btn_start)
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self._stop)
+        btn_row.addWidget(self.btn_stop)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
 
-        # --- Avanzamento ---
-        self.progresso = QProgressBar()
-        layout.addWidget(self.progresso)
+        # --- Progress ---
+        self.progress = QProgressBar()
+        layout.addWidget(self.progress)
 
         # --- Log ---
         layout.addWidget(QLabel("Log:"))
@@ -190,96 +191,95 @@ class Finestra(QMainWindow):
         layout.addWidget(self.txt_log, stretch=1)
 
     # ------------------------------------------------------------------
-    # Azioni
+    # Actions
     # ------------------------------------------------------------------
-    def _scegli_template(self):
+    def _pick_template(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "Scegli il template SVG", "",
-            "File SVG (*.svg);;Tutti i file (*)")
+            self, "Choose the SVG template", "",
+            "SVG files (*.svg);;All files (*)")
         if path:
             self.in_template.setText(path)
 
-    def _scegli_cartella(self, campo):
-        path = QFileDialog.getExistingDirectory(self, "Scegli la cartella")
+    def _pick_folder(self, field):
+        path = QFileDialog.getExistingDirectory(self, "Choose a folder")
         if path:
-            campo.setText(path)
+            field.setText(path)
 
-    def _avvia(self):
+    def _start(self):
         if not CAIROSVG_OK:
             QMessageBox.critical(
-                self, "Dipendenza mancante",
-                "Il modulo 'cairosvg' non è installato.\n"
-                "Installalo con:\n\npip install cairosvg")
+                self, "Missing dependency",
+                "The 'cairosvg' module is not installed.\n"
+                "Install it with:\n\npip install cairosvg")
             return
 
         template = self.in_template.text().strip()
         if not template:
-            QMessageBox.warning(self, "Dati mancanti",
-                                "Seleziona il file template SVG.")
+            QMessageBox.warning(self, "Missing data",
+                                "Please select the SVG template file.")
             return
         if not Path(template).is_file():
-            QMessageBox.critical(self, "File non trovato",
-                                 f"Il file non esiste:\n{template}")
+            QMessageBox.critical(self, "File not found",
+                                 f"The file does not exist:\n{template}")
             return
         if self.spin_end.value() < self.spin_start.value():
             QMessageBox.warning(
-                self, "Errore",
-                "L'episodio finale deve essere maggiore o uguale a quello "
-                "iniziale.")
+                self, "Error",
+                "The last episode must be greater than or equal to the "
+                "first one.")
             return
 
-        self.lavoro = Lavoro(
+        self.worker = CoverWorker(
             template, self.in_svg.text(), self.in_png.text(),
             self.spin_start.value(), self.spin_end.value(),
-            self.in_prefisso.text())
-        self.lavoro.log.connect(self.log_msg)
-        self.lavoro.progresso.connect(self.progresso.value)
-        self.lavoro.finito.connect(self._finito)
+            self.in_prefix.text())
+        self.worker.log.connect(self.log_msg)
+        self.worker.progress.connect(self.progress.value)
+        self.worker.finished.connect(self._finished)
 
-        from PyQt6.QtCore import QThread
         self.thread = QThread(self)
-        self.lavoro.moveToThread(self.thread)
-        self.thread.started.connect(self.lavoro.run)
-        self.lavoro.finito.connect(self.thread.quit)
+        self.worker.moveToThread(self.thread)
+        self.thread.started.connect(self.worker.run)
+        self.worker.finished.connect(self.thread.quit)
 
-        self.btn_avvia.setEnabled(False)
-        self.btn_ferma.setEnabled(True)
-        self.progresso.setRange(0, self.spin_end.value()
-                                - self.spin_start.value() + 1)
-        self.progresso.setValue(0)
+        self.btn_start.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self.progress.setRange(0, self.spin_end.value()
+                               - self.spin_start.value() + 1)
+        self.progress.setValue(0)
 
         self.thread.start()
 
-    def _ferma(self):
-        if self.lavoro is not None:
-            self.lavoro.ferma()
+    def _stop(self):
+        if self.worker is not None:
+            self.worker.stop()
 
-    def _finito(self):
-        self.btn_avvia.setEnabled(True)
-        self.btn_ferma.setEnabled(False)
+    def _finished(self):
+        self.btn_start.setEnabled(True)
+        self.btn_stop.setEnabled(False)
         if self.thread is not None:
             self.thread.wait(2000)
             self.thread = None
-            self.lavoro = None
+            self.worker = None
 
-    def log_msg(self, messaggio):
-        self.txt_log.appendPlainText(messaggio)
+    def log_msg(self, message):
+        self.txt_log.appendPlainText(message)
 
-    def closeEvent(self, evento):
+    def closeEvent(self, event):
         if self.thread is not None and self.thread.isRunning():
-            self.lavoro.ferma()
+            self.worker.stop()
             self.thread.quit()
             if not self.thread.wait(3000):
-                evento.ignore()
+                event.ignore()
                 QMessageBox.warning(
-                    self, "Elaborazione in corso",
-                    "Attendi il termine o riprova tra qualche istante.")
+                    self, "Work in progress",
+                    "Please wait for the job to finish and try again.")
                 return
-        evento.accept()
+        event.accept()
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
-    finestra = Finestra()
-    finestra.show()
+    window = MainWindow()
+    window.show()
     sys.exit(app.exec())
